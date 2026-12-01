@@ -1,0 +1,1107 @@
+import { defineControlUiPlugin } from 'openclaw/plugin-sdk/control-ui';
+import { createFeatureClient } from 'openclaw/plugin-sdk/feature-contract';
+import { contract } from './contract.mjs';
+import './control-ui.css';
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function btn(label, onClick, variant = '') {
+  const b = el('button', label, `pk-btn${variant ? ` pk-btn--${variant}` : ''}`);
+  b.type = 'button';
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val.toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+function createChevronIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'pk-chevron');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M6 3.5L10.5 8L6 12.5');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.6');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  svg.append(path);
+  return svg;
+}
+
+function createDisclosureSummary(label, hint = '') {
+  const summary = el('summary', undefined, 'pk-disclosure-summary');
+  const textWrap = el('span', undefined, 'pk-disclosure-label');
+  textWrap.append(el('span', label, 'pk-disclosure-title'));
+  if (hint) {
+    textWrap.append(el('span', hint, 'pk-disclosure-hint'));
+  }
+  summary.append(textWrap, createChevronIcon());
+  return summary;
+}
+
+function impactTile(label, value, note) {
+  const box = el('div', undefined, 'pk-impact-item');
+  box.append(
+    el('span', label, 'pk-impact-label'),
+    el('span', value, 'pk-impact-value'),
+    el('span', note, 'pk-impact-note'),
+  );
+  return box;
+}
+
+function mountParakeetPage(container, initialContext) {
+  let context = initialContext;
+  let disposed = false;
+  let state = null;
+  let gatewayConfig = null;
+  let talkCatalog = null;
+  let switchingProvider = false;
+  let pollTimer = null;
+  let bannerMsg = '';
+  let bannerError = false;
+  let autoActivatePending = false;
+
+  // Draft form state so edits survive background status refreshes.
+  let draftModel = '';
+  let draftCustomModelMode = false;
+  let draftCustomModelPath = '';
+  let draftAutoStart = true;
+  let draftCollapseWs = true;
+  let draftRemoveFillers = false;
+  let draftStripPeriod = false;
+  let draftDict = [];
+  let settingsDirty = false;
+  let saving = false;
+
+  // Secondary collapsible states.
+  let testOpen = false;
+  let maintenanceOpen = false;
+  let logLines = null;
+
+  // Secondary mic test state.
+  let recorder = null;
+  let recordingStream = null;
+  let recordedChunks = [];
+  let testBusy = false;
+  let testStatus = '';
+  let testResult = null;
+  let testError = '';
+
+  const feature = createFeatureClient(contract, context.host);
+  const root = el('main', undefined, 'pk-page');
+  container.append(root);
+
+  async function invoke(op, input = {}) {
+    const res = await feature.invoke(op, input);
+    return JSON.parse(res.json);
+  }
+
+  function setBanner(msg, isError = false) {
+    bannerMsg = msg;
+    bannerError = isError;
+    render();
+  }
+
+  function syncDraftFromState() {
+    if (!state?.settings) return;
+    const savedModel = state.settings.model || state.catalog?.[0]?.id || '';
+    const inCatalog = (state.catalog || []).some((m) => m.id === savedModel);
+    draftModel = savedModel;
+    draftCustomModelMode = !inCatalog;
+    draftCustomModelPath = inCatalog ? '' : savedModel;
+    draftAutoStart = state.settings.autoStart !== false;
+    draftCollapseWs = state.settings.cleanup?.collapseWhitespace !== false;
+    draftRemoveFillers = state.settings.cleanup?.removeFillers !== false;
+    draftStripPeriod = state.settings.cleanup?.stripTrailingPeriod !== false;
+    draftDict = (state.settings.dictionary || []).map((d) => ({ ...d }));
+    settingsDirty = false;
+  }
+
+  async function refreshGatewayConfig() {
+    try {
+      const [cfgRes, catalogRes] = await Promise.all([
+        context.host.request('config.get', {}),
+        context.host.request('talk.catalog', {}).catch(() => null),
+      ]);
+      gatewayConfig = cfgRes?.config ?? cfgRes ?? null;
+      talkCatalog = catalogRes?.transcription ?? null;
+    } catch {
+      gatewayConfig = null;
+      talkCatalog = null;
+    }
+  }
+
+  const PROVIDER_LABELS = {
+    'parakeet-local': 'NVIDIA Parakeet (Local)',
+    elevenlabs: 'ElevenLabs',
+    openai: 'OpenAI',
+    deepgram: 'Deepgram',
+    mistral: 'Mistral',
+    xai: 'xAI',
+  };
+
+  function getAvailableProviders(routing) {
+    const byId = new Map();
+    const add = (id, label) => {
+      if (!id || typeof id !== 'string') return;
+      const key = id.trim();
+      if (!key) return;
+      if (!byId.has(key)) {
+        byId.set(key, { id: key, label: label || PROVIDER_LABELS[key] || key });
+      }
+    };
+
+    if (state?.installed) {
+      add('parakeet-local', 'NVIDIA Parakeet (Local)');
+    }
+    for (const p of talkCatalog?.providers || []) {
+      if (p?.configured) add(p.id, PROVIDER_LABELS[p.id] || p.label || p.id);
+    }
+    const configuredStreaming =
+      gatewayConfig?.plugins?.entries?.['voice-call']?.config?.streaming?.providers || {};
+    for (const id of Object.keys(configuredStreaming)) {
+      add(id, PROVIDER_LABELS[id] || id);
+    }
+    if (routing.activeProvider) {
+      add(routing.activeProvider, PROVIDER_LABELS[routing.activeProvider] || routing.activeProvider);
+    }
+    if (state?.settings?.providerBackup?.streamingProvider) {
+      const prev = state.settings.providerBackup.streamingProvider;
+      add(prev, PROVIDER_LABELS[prev] || prev);
+    }
+    return Array.from(byId.values());
+  }
+
+  function getRoutingState() {
+    const mediaModels = gatewayConfig?.tools?.media?.models || [];
+    const firstAudio = mediaModels.find((m) => !m.capabilities || m.capabilities.includes('audio'));
+    const streamingProvider =
+      gatewayConfig?.plugins?.entries?.['voice-call']?.config?.streaming?.provider ||
+      talkCatalog?.activeProvider ||
+      null;
+    return {
+      activeProvider: streamingProvider,
+      isBatchLocal: firstAudio?.provider === 'parakeet-local',
+      isStreamingLocal: streamingProvider === 'parakeet-local',
+      isFullyActive:
+        firstAudio?.provider === 'parakeet-local' && streamingProvider === 'parakeet-local',
+    };
+  }
+
+  function isDeferredSaveError(err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return /saved but deferred/i.test(msg);
+  }
+
+  async function patchGatewayConfig(rawObj, extra = {}) {
+    const cfgRes = await context.host.request('config.get', {});
+    const baseHash = cfgRes?.hash || cfgRes?.baseHash;
+    try {
+      await context.host.request('config.patch', {
+        raw: JSON.stringify(rawObj),
+        ...extra,
+        ...(baseHash ? { baseHash } : {}),
+      });
+      return { deferred: false };
+    } catch (err) {
+      if (isDeferredSaveError(err)) {
+        return { deferred: true };
+      }
+      throw err;
+    }
+  }
+
+  async function switchTranscriptionProvider(targetProvider) {
+    if (!targetProvider || switchingProvider) return;
+    switchingProvider = true;
+    render();
+    try {
+      const targetLabel = PROVIDER_LABELS[targetProvider] || targetProvider;
+      if (targetProvider === 'parakeet-local') {
+        const { deferred } = await wireOpenClawToParakeet();
+        await refreshAll();
+        if (deferred) {
+          setTimeout(() => {
+            if (!disposed) refreshAll();
+          }, 3000);
+          setBanner(
+            `Saved dictation provider as ${targetLabel}. Applying as soon as active chat turns finish.`,
+            false,
+          );
+        } else {
+          setBanner(`Dictation provider switched to ${targetLabel}.`, false);
+        }
+        return;
+      }
+      await refreshGatewayConfig();
+      const patch = {
+        plugins: {
+          entries: {
+            'voice-call': {
+              config: {
+                streaming: { provider: targetProvider },
+              },
+            },
+          },
+        },
+      };
+      // If Parakeet was previously set as the first batch audio model, restore backup or drop it.
+      const backup = state?.settings?.providerBackup;
+      if (backup?.mediaModels !== undefined && backup?.mediaModels !== null) {
+        patch.tools = { media: { models: backup.mediaModels } };
+      } else {
+        const mediaModels = gatewayConfig?.tools?.media?.models || [];
+        if (mediaModels.some((m) => m.provider === 'parakeet-local')) {
+          patch.tools = {
+            media: {
+              models: mediaModels.filter((m) => m.provider !== 'parakeet-local'),
+            },
+          };
+        }
+      }
+      const { deferred } = await patchGatewayConfig(
+        patch,
+        patch.tools?.media?.models ? { replacePaths: ['tools.media.models'] } : {},
+      );
+      await refreshAll();
+      if (deferred) {
+        setTimeout(() => {
+          if (!disposed) refreshAll();
+        }, 3000);
+        setBanner(
+          `Saved dictation provider as ${targetLabel}. Applying as soon as active chat turns finish.`,
+          false,
+        );
+      } else {
+        setBanner(`Dictation provider switched to ${targetLabel}.`, false);
+      }
+    } catch (err) {
+      setBanner(
+        `Could not switch provider: ${err instanceof Error ? err.message : String(err)}`,
+        true,
+      );
+    } finally {
+      switchingProvider = false;
+      render();
+    }
+  }
+
+  async function ensureBackupSaved() {
+    if (state?.settings?.providerBackup) return;
+    const backup = {
+      savedAt: new Date().toISOString(),
+      mediaModels: gatewayConfig?.tools?.media?.models ?? null,
+      streamingProvider:
+        gatewayConfig?.plugins?.entries?.['voice-call']?.config?.streaming?.provider ?? null,
+    };
+    state = await invoke('record_provider_backup', { backupJson: JSON.stringify(backup) });
+  }
+
+  async function wireOpenClawToParakeet() {
+    await refreshGatewayConfig();
+    await ensureBackupSaved();
+    const nonAudio = (gatewayConfig?.tools?.media?.models || []).filter(
+      (m) => Array.isArray(m.capabilities) && !m.capabilities.includes('audio'),
+    );
+    const nextModels = [
+      {
+        provider: 'parakeet-local',
+        model: state.settings.model,
+        capabilities: ['audio'],
+      },
+      ...nonAudio,
+    ];
+    const res = await patchGatewayConfig(
+      {
+        tools: { media: { audio: { enabled: true }, models: nextModels } },
+        plugins: {
+          entries: {
+            'voice-call': {
+              config: {
+                streaming: { provider: 'parakeet-local' },
+              },
+            },
+          },
+        },
+      },
+      { replacePaths: ['tools.media.models'] },
+    );
+    await refreshGatewayConfig();
+    return res;
+  }
+
+  async function restorePreviousProvider() {
+    const backup = state?.settings?.providerBackup;
+    if (!backup) return;
+    try {
+      const patch = {};
+      if (backup.mediaModels !== null) {
+        patch.tools = { media: { models: backup.mediaModels } };
+      }
+      if (backup.streamingProvider !== null) {
+        patch.plugins = {
+          entries: {
+            'voice-call': {
+              config: {
+                streaming: { provider: backup.streamingProvider },
+              },
+            },
+          },
+        };
+      }
+      const cfgRes = await context.host.request('config.get', {});
+      const baseHash = cfgRes?.hash || cfgRes?.baseHash;
+      await context.host.request('config.patch', {
+        raw: JSON.stringify(patch),
+        ...(patch.tools?.media?.models ? { replacePaths: ['tools.media.models'] } : {}),
+        ...(baseHash ? { baseHash } : {}),
+      });
+      state = await invoke('record_provider_backup', { backupJson: null });
+      await refreshAll();
+      setBanner('Switched dictation back to your previous provider.', false);
+    } catch (err) {
+      setBanner(
+        `Could not switch back: ${err instanceof Error ? err.message : String(err)}`,
+        true,
+      );
+    }
+  }
+
+  async function runDownloadOrActivate() {
+    try {
+      if (state.installed && state.worker.ready) {
+        setBanner('Activating NVIDIA Parakeet for dictation…', false);
+        await wireOpenClawToParakeet();
+        await refreshAll();
+        setBanner('NVIDIA Parakeet is active for dictation.', false);
+        return;
+      }
+      autoActivatePending = true;
+      setBanner('Downloading NVIDIA Parakeet and starting local runtime…', false);
+      state = await invoke('setup', { model: draftModel || state.settings.model });
+      schedulePoll();
+      render();
+    } catch (err) {
+      autoActivatePending = false;
+      setBanner(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  async function saveSettings() {
+    const resolvedModel = draftCustomModelMode ? draftCustomModelPath.trim() : draftModel;
+    if (!resolvedModel) {
+      setBanner('Enter a local model path or select a built-in model.', true);
+      return;
+    }
+    saving = true;
+    render();
+    try {
+      const cleanedDict = draftDict
+        .map((d) => ({
+          from: (d.from || '').trim(),
+          to: (d.to || '').trim(),
+          caseSensitive: Boolean(d.caseSensitive),
+          wholeWord: d.wholeWord !== false,
+        }))
+        .filter((d) => d.from && d.to);
+      state = await invoke('save_settings', {
+        model: resolvedModel,
+        autoStart: draftAutoStart,
+        cleanup: {
+          collapseWhitespace: draftCollapseWs,
+          removeFillers: draftRemoveFillers,
+          stripTrailingPeriod: draftStripPeriod,
+        },
+        dictionary: cleanedDict,
+      });
+      syncDraftFromState();
+      setBanner('Settings saved.', false);
+    } catch (err) {
+      setBanner(`Save failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      saving = false;
+      render();
+    }
+  }
+
+  function stopMicStream() {
+    if (recordingStream) {
+      for (const track of recordingStream.getTracks()) track.stop();
+      recordingStream = null;
+    }
+  }
+
+  async function startMicTest() {
+    testError = '';
+    testResult = null;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      testError = 'Microphone recording is not available in this browser.';
+      render();
+      return;
+    }
+    try {
+      recordingStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recordedChunks = [];
+      const mimeCandidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4;codecs=mp4a.40.2',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      const preferredMime =
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || ''
+          : '';
+      recorder = preferredMime
+        ? new MediaRecorder(recordingStream, { mimeType: preferredMime })
+        : new MediaRecorder(recordingStream);
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        const resolvedMime =
+          recorder?.mimeType || recordedChunks[0]?.type || preferredMime || 'audio/mp4';
+        stopMicStream();
+        const blob = new Blob(recordedChunks, { type: resolvedMime });
+        recorder = null;
+        if (blob.size < 256) {
+          testStatus = '';
+          testError = 'Recording was too short. Hold and speak for a second or two.';
+          render();
+          return;
+        }
+        testBusy = true;
+        testStatus = 'Transcribing locally…';
+        render();
+        try {
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          const chunkBytes = 30 * 1024; // ~40 KiB base64, safely under 64 KiB cap
+          const total = Math.max(1, Math.ceil(bytes.length / chunkBytes));
+          const uploadId = `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+          for (let i = 0; i < total; i += 1) {
+            const slice = bytes.subarray(i * chunkBytes, (i + 1) * chunkBytes);
+            await invoke('test_upload_chunk', {
+              uploadId,
+              index: i,
+              total,
+              chunkBase64: bytesToBase64(slice),
+              mime: blob.type || resolvedMime,
+            });
+          }
+          const res = await invoke('test_transcribe', { uploadId });
+          testResult = res;
+          testStatus = '';
+        } catch (err) {
+          testStatus = '';
+          testError = err instanceof Error ? err.message : String(err);
+        } finally {
+          testBusy = false;
+          render();
+        }
+      };
+      recorder.start();
+      testStatus = 'Recording… click Stop when finished.';
+      render();
+    } catch (err) {
+      stopMicStream();
+      recorder = null;
+      testError = err instanceof Error ? err.message : String(err);
+      render();
+    }
+  }
+
+  function stopMicTest() {
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+    }
+  }
+
+  async function refreshAll() {
+    try {
+      const [nextState] = await Promise.all([invoke('status', {}), refreshGatewayConfig()]);
+      if (disposed) return;
+      state = nextState;
+      if (!settingsDirty) {
+        syncDraftFromState();
+      }
+      if (autoActivatePending && !state.setup.running) {
+        if (state.worker.ready) {
+          autoActivatePending = false;
+          try {
+            await wireOpenClawToParakeet();
+            setBanner('NVIDIA Parakeet is ready and active for dictation.', false);
+          } catch (err) {
+            setBanner(
+              `Model is ready, but activating dictation failed: ${err instanceof Error ? err.message : String(err)}`,
+              true,
+            );
+          }
+        } else if (state.setup.error) {
+          autoActivatePending = false;
+          setBanner(`Setup failed: ${state.setup.error}`, true);
+        }
+      }
+      schedulePoll();
+      render();
+    } catch (err) {
+      if (!disposed) {
+        setBanner(err instanceof Error ? err.message : String(err), true);
+      }
+    }
+  }
+
+  function schedulePoll() {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (disposed) return;
+    if (state?.setup?.running || state?.worker?.loading || autoActivatePending) {
+      pollTimer = setTimeout(() => {
+        refreshAll();
+      }, 1500);
+    }
+  }
+
+  function renderStatusCard(routing, canWrite, selectedCatalog) {
+    const host = state.host;
+    const isActive = state.installed && state.worker.ready && routing.isFullyActive;
+    const providers = getAvailableProviders(routing);
+
+    if (state.installed && !state.setup.running) {
+      const card = el('section', undefined, `pk-card${isActive ? ' pk-card--active' : ''}`);
+      const top = el('div', undefined, 'pk-status-row');
+      const left = el('div', undefined, 'pk-status-main');
+      const heading = el('div', undefined, 'pk-status-heading');
+      const dotCls = isActive || state.worker.ready ? 'pk-dot pk-dot--ok' : 'pk-dot pk-dot--idle';
+      const titleText = isActive
+        ? 'Active for dictation'
+        : state.worker.ready
+          ? 'Ready (using another provider)'
+          : 'Installed (worker stopped)';
+      heading.append(el('span', '', dotCls), el('h2', titleText));
+      const runLabel = state.worker.ready
+        ? state.worker.shared
+          ? 'Running locally (shared)'
+          : 'Running locally'
+        : 'Stopped';
+      const modelLabel = selectedCatalog?.label || state.settings.model;
+      const diskLabel = state.cacheBytes > 0 ? ` · ${formatBytes(state.cacheBytes)} on disk` : '';
+      const meta = el('p', `${modelLabel} · ${runLabel}${diskLabel}`, 'pk-muted');
+      left.append(heading, meta);
+      top.append(left);
+
+      if (providers.length > 1) {
+        const switcher = el('div', undefined, 'pk-provider-switcher');
+        switcher.append(el('label', 'Dictation provider', 'pk-provider-label'));
+        const select = el('select', undefined, 'pk-select pk-provider-select');
+        const current = routing.activeProvider || (isActive ? 'parakeet-local' : providers[0].id);
+        for (const p of providers) {
+          const opt = el('option', p.label);
+          opt.value = p.id;
+          if (p.id === current) opt.selected = true;
+          select.append(opt);
+        }
+        select.disabled = !canWrite || switchingProvider;
+        select.addEventListener('change', () => {
+          switchTranscriptionProvider(select.value);
+        });
+        switcher.append(select);
+        top.append(switcher);
+      } else if (!isActive) {
+        const activateBtn = btn('Use for dictation', runDownloadOrActivate, 'primary');
+        activateBtn.disabled = !canWrite;
+        top.append(activateBtn);
+      }
+
+      card.append(top);
+      return card;
+    }
+
+    // First-run setup card with upfront resource disclosure.
+    const setupCard = el('section', undefined, 'pk-card');
+    setupCard.append(
+      el('h2', 'Set up local dictation on this device'),
+      el(
+        'p',
+        `Downloads the NVIDIA Parakeet speech model once so OpenClaw can transcribe speech privately using ${host.accelerator || 'local hardware'}.`,
+        'pk-muted',
+      ),
+    );
+
+    const grid = el('div', undefined, 'pk-impact-grid');
+    const defaultSizeGb = selectedCatalog?.approxSizeGb ?? (host.backend === 'mlx' ? 2.51 : 0.64);
+    const runtimeMb = host.approxRuntimeMb ?? 450;
+    const ramGb = host.approxRamGb ?? 1.5;
+    grid.append(
+      impactTile(
+        'Disk',
+        `~${defaultSizeGb.toFixed(defaultSizeGb < 1 ? 2 : 1)} GB`,
+        state.host.freeDiskGb !== null
+          ? `${state.host.freeDiskGb} GB free (+ ~${runtimeMb} MB runtime)`
+          : `+ ~${runtimeMb} MB isolated runtime`,
+      ),
+      impactTile('Memory', `~${ramGb} GB active`, `${host.totalMemGb} GB total RAM`),
+      impactTile('Compute', host.accelerator || 'Local compute', host.cpuModel || 'On-device'),
+      impactTile('Privacy', '100% local', 'Audio never leaves this device'),
+    );
+    setupCard.append(grid);
+
+    const blockers = [];
+    if (!host.supported) blockers.push(`Unsupported OS/architecture (${host.platform}/${host.arch})`);
+    if (!host.enoughRam) blockers.push(`Needs at least ${host.minRamGb ?? 4} GB RAM (found ${host.totalMemGb} GB)`);
+    if (!host.enoughDisk) blockers.push(`Needs at least ${host.minDiskGb ?? 2} GB free disk (${host.freeDiskGb ?? '?'} GB free)`);
+
+    if (blockers.length > 0) {
+      const list = el('div', undefined, 'pk-checks');
+      for (const msg of blockers) {
+        list.append(el('span', msg, 'pk-badge pk-badge--err'));
+      }
+      setupCard.append(list);
+    }
+
+    if (state.setup.running || autoActivatePending) {
+      const phases = [
+        ['venv', 'Create isolated Python environment'],
+        ['packages', `Install ${host.accelerator || 'Parakeet'} runtime`],
+        ['download', `Download ${selectedCatalog?.label || state.settings.model}`],
+        ['starting', 'Start local worker and activate dictation'],
+      ];
+      const phaseOrder = ['venv', 'packages', 'download', 'starting', 'ready'];
+      const curIdx = phaseOrder.indexOf(state.setup.phase);
+      const list = el('ul', undefined, 'pk-steps');
+      for (const [key, label] of phases) {
+        const idx = phaseOrder.indexOf(key);
+        const cls =
+          idx < curIdx
+            ? 'pk-step pk-step--done'
+            : idx === curIdx
+              ? 'pk-step pk-step--active'
+              : 'pk-step';
+        list.append(el('li', `${idx < curIdx ? '✓ ' : ''}${label}`, cls));
+      }
+      setupCard.append(list);
+    }
+
+    if (state.setup.error) {
+      setupCard.append(el('div', state.setup.error, 'pk-banner pk-banner--err'));
+    }
+
+    const actions = el('div', undefined, 'pk-actions');
+    const primaryBtn = btn(
+      state.setup.running ? 'Setting up…' : 'Download & Activate',
+      runDownloadOrActivate,
+      'primary',
+    );
+    primaryBtn.disabled = !canWrite || state.setup.running || !host.readyToInstall;
+    actions.append(primaryBtn);
+    setupCard.append(actions);
+    return setupCard;
+  }
+
+  function renderSettingsCard() {
+    const card = el('section', undefined, 'pk-card');
+    card.append(el('h2', 'Dictation Settings'));
+
+    const modelRow = el('div', undefined, 'pk-form-row');
+    modelRow.append(el('label', 'Model'));
+    const modelSelect = el('select', undefined, 'pk-select');
+    for (const item of state.catalog) {
+      const opt = el('option', `${item.label} (~${item.approxSizeGb} GB)`);
+      opt.value = item.id;
+      if (!draftCustomModelMode && item.id === draftModel) opt.selected = true;
+      modelSelect.append(opt);
+    }
+    const customOpt = el('option', 'Custom local path…');
+    customOpt.value = '__custom__';
+    if (draftCustomModelMode) customOpt.selected = true;
+    modelSelect.append(customOpt);
+    modelSelect.addEventListener('change', () => {
+      if (modelSelect.value === '__custom__') {
+        draftCustomModelMode = true;
+      } else {
+        draftCustomModelMode = false;
+        draftModel = modelSelect.value;
+      }
+      settingsDirty = true;
+      render();
+    });
+    modelRow.append(modelSelect);
+    card.append(modelRow);
+
+    if (draftCustomModelMode) {
+      const pathRow = el('div', undefined, 'pk-form-row');
+      pathRow.append(el('label', 'Local model path'));
+      const pathInput = el('input', undefined, 'pk-input');
+      pathInput.value = draftCustomModelPath;
+      pathInput.placeholder = '~/models/parakeet-tdt-0.6b-v3';
+      pathInput.addEventListener('input', () => {
+        draftCustomModelPath = pathInput.value;
+        draftModel = pathInput.value.trim();
+        settingsDirty = true;
+        saveBtn.disabled = false;
+      });
+      pathRow.append(pathInput);
+      card.append(pathRow);
+    }
+
+    const checks = el('div', undefined, 'pk-checkbox-list');
+    const mkCheck = (labelText, checked, onChange) => {
+      const lbl = el('label', undefined, 'pk-checkbox');
+      const input = el('input');
+      input.type = 'checkbox';
+      input.checked = Boolean(checked);
+      input.addEventListener('change', () => {
+        onChange(input.checked);
+        settingsDirty = true;
+        saveBtn.disabled = false;
+      });
+      lbl.append(input, el('span', labelText));
+      checks.append(lbl);
+    };
+    mkCheck('Start automatically when OpenClaw starts', draftAutoStart, (v) => {
+      draftAutoStart = v;
+    });
+    mkCheck('Collapse extra whitespace', draftCollapseWs, (v) => {
+      draftCollapseWs = v;
+    });
+    mkCheck('Remove spoken filler words (um, uh, erm, hmm)', draftRemoveFillers, (v) => {
+      draftRemoveFillers = v;
+    });
+    mkCheck('Strip trailing period on short prompts', draftStripPeriod, (v) => {
+      draftStripPeriod = v;
+    });
+    card.append(checks);
+
+    // Custom Dictionary
+    const dictHeader = el('div', undefined, 'pk-subhead');
+    const dictTitle = el('div');
+    dictTitle.append(
+      el('h3', 'Word replacements'),
+      el('p', 'Fix names or product terms automatically after transcription.', 'pk-muted'),
+    );
+    dictHeader.append(
+      dictTitle,
+      btn('Add word', () => {
+        draftDict.push({ from: '', to: '', caseSensitive: false, wholeWord: true });
+        settingsDirty = true;
+        render();
+      }),
+    );
+    card.append(dictHeader);
+
+    if (draftDict.length > 0) {
+      const dictTable = el('table', undefined, 'pk-dict-table');
+      const thead = el('thead');
+      const headRow = el('tr');
+      headRow.append(el('th', 'Heard as'), el('th', 'Replace with'), el('th', 'Whole word'), el('th', ''));
+      thead.append(headRow);
+      dictTable.append(thead);
+
+      const tbody = el('tbody');
+      draftDict.forEach((entry, index) => {
+        const tr = el('tr');
+        const fromIn = el('input', undefined, 'pk-input');
+        fromIn.placeholder = 'e.g. open claw';
+        fromIn.value = entry.from;
+        fromIn.addEventListener('input', () => {
+          draftDict[index].from = fromIn.value;
+          settingsDirty = true;
+          saveBtn.disabled = false;
+        });
+        const toIn = el('input', undefined, 'pk-input');
+        toIn.placeholder = 'e.g. OpenClaw';
+        toIn.value = entry.to;
+        toIn.addEventListener('input', () => {
+          draftDict[index].to = toIn.value;
+          settingsDirty = true;
+          saveBtn.disabled = false;
+        });
+        const wholeChk = el('input');
+        wholeChk.type = 'checkbox';
+        wholeChk.checked = entry.wholeWord !== false;
+        wholeChk.addEventListener('change', () => {
+          draftDict[index].wholeWord = wholeChk.checked;
+          settingsDirty = true;
+          saveBtn.disabled = false;
+        });
+        const delBtn = btn('Remove', () => {
+          draftDict.splice(index, 1);
+          settingsDirty = true;
+          render();
+        });
+        const td1 = el('td');
+        td1.append(fromIn);
+        const td2 = el('td');
+        td2.append(toIn);
+        const td3 = el('td');
+        td3.append(wholeChk);
+        const td4 = el('td');
+        td4.append(delBtn);
+        tr.append(td1, td2, td3, td4);
+        tbody.append(tr);
+      });
+      dictTable.append(tbody);
+      card.append(dictTable);
+    }
+
+    const actions = el('div', undefined, 'pk-actions');
+    const saveBtn = btn(saving ? 'Saving…' : 'Save changes', saveSettings, 'primary');
+    saveBtn.disabled = saving || !settingsDirty;
+    actions.append(saveBtn);
+    card.append(actions);
+    return card;
+  }
+
+  function renderTestDetails() {
+    const details = el('details', undefined, 'pk-disclosure');
+    details.open = testOpen;
+    details.addEventListener('toggle', () => {
+      testOpen = details.open;
+    });
+    details.append(createDisclosureSummary('Test microphone', 'Record a short clip locally'));
+
+    const body = el('div', undefined, 'pk-disclosure-body');
+    body.append(
+      el('p', 'Record a short clip to verify local transcription and your word replacements.', 'pk-muted'),
+    );
+
+    const actions = el('div', undefined, 'pk-actions');
+    if (recorder && recorder.state === 'recording') {
+      actions.append(btn('Stop & transcribe', stopMicTest, 'primary'));
+    } else {
+      const recBtn = btn(testBusy ? 'Transcribing…' : 'Record test clip', startMicTest);
+      recBtn.disabled = testBusy || !state.worker.ready;
+      actions.append(recBtn);
+    }
+    body.append(actions);
+
+    if (testStatus) {
+      body.append(el('p', testStatus, 'pk-muted pk-test-status'));
+    }
+    if (testError) {
+      body.append(el('div', testError, 'pk-banner pk-banner--err pk-test-status'));
+    }
+    if (testResult) {
+      const box = el('div', undefined, 'pk-test-result');
+      box.append(
+        el('div', testResult.text || '(No speech detected)', 'pk-test-text'),
+        el('div', `${testResult.latencyMs} ms locally`, 'pk-muted'),
+      );
+      body.append(box);
+    }
+
+    details.append(body);
+    return details;
+  }
+
+  function renderMaintenanceDetails() {
+    const details = el('details', undefined, 'pk-disclosure');
+    details.open = maintenanceOpen;
+    details.addEventListener('toggle', () => {
+      maintenanceOpen = details.open;
+    });
+    details.append(createDisclosureSummary('Advanced & maintenance', 'Worker controls, model storage, and logs'));
+
+    const body = el('div', undefined, 'pk-disclosure-body');
+    const actions = el('div', undefined, 'pk-actions');
+    if (state.installed) {
+      if (state.worker.running) {
+        actions.append(
+          btn('Restart worker', async () => {
+            try {
+              state = await invoke('worker_control', { action: 'restart' });
+              setBanner('Worker restarted.', false);
+            } catch (err) {
+              setBanner(err instanceof Error ? err.message : String(err), true);
+            }
+          }),
+          btn('Stop worker', async () => {
+            try {
+              state = await invoke('worker_control', { action: 'stop' });
+              setBanner('Worker stopped.', false);
+            } catch (err) {
+              setBanner(err instanceof Error ? err.message : String(err), true);
+            }
+          }),
+        );
+      } else {
+        actions.append(
+          btn('Start worker', async () => {
+            try {
+              state = await invoke('worker_control', { action: 'start' });
+              setBanner('Worker started.', false);
+            } catch (err) {
+              setBanner(err instanceof Error ? err.message : String(err), true);
+            }
+          }),
+        );
+      }
+    }
+
+    if (state.cacheBytes > 0) {
+      actions.append(
+        btn(
+          `Remove model (${formatBytes(state.cacheBytes)})`,
+          async () => {
+            if (!globalThis.confirm(`Delete downloaded Parakeet model (${formatBytes(state.cacheBytes)})?`)) {
+              return;
+            }
+            try {
+              const res = await invoke('delete_cache', {});
+              state = res.status;
+              setBanner(`Removed model (${formatBytes(res.freedBytes)} freed).`, false);
+            } catch (err) {
+              setBanner(err instanceof Error ? err.message : String(err), true);
+            }
+          },
+          'danger',
+        ),
+      );
+    }
+
+    actions.append(
+      btn(logLines === null ? 'View logs' : 'Refresh logs', async () => {
+        try {
+          const res = await invoke('logs', { lines: 120 });
+          logLines = res.lines || [];
+          maintenanceOpen = true;
+          render();
+        } catch (err) {
+          logLines = [err instanceof Error ? err.message : String(err)];
+          maintenanceOpen = true;
+          render();
+        }
+      }),
+    );
+
+    body.append(actions);
+
+    if (logLines !== null) {
+      body.append(
+        el('pre', logLines.length ? logLines.join('\n') : '(No logs yet)', 'pk-logs'),
+      );
+    }
+
+    details.append(body);
+    return details;
+  }
+
+  function render() {
+    root.replaceChildren();
+
+    const header = el('header', undefined, 'pk-header');
+    header.append(
+      el('h1', 'NVIDIA Parakeet'),
+      el(
+        'p',
+        state?.host?.accelerator
+          ? `On-device speech-to-text for OpenClaw · ${state.host.accelerator}`
+          : 'On-device speech-to-text for OpenClaw (macOS, Windows, Linux).',
+        'pk-subtitle',
+      ),
+    );
+    root.append(header);
+
+    if (bannerMsg) {
+      root.append(el('div', bannerMsg, `pk-banner${bannerError ? ' pk-banner--err' : ''}`));
+    }
+
+    if (!state) {
+      root.append(el('div', 'Loading…', 'pk-card pk-muted'));
+      return;
+    }
+
+    const routing = getRoutingState();
+    const canWrite = context.host.connection?.canWrite !== false;
+    const selectedCatalog =
+      state.catalog.find((m) => m.id === state.settings.model) || state.catalog[0];
+
+    root.append(renderStatusCard(routing, canWrite, selectedCatalog));
+
+    if (state.installed) {
+      root.append(renderSettingsCard());
+    }
+
+    const secondary = el('div', undefined, 'pk-secondary');
+    if (state.installed) {
+      secondary.append(renderTestDetails());
+    }
+    secondary.append(renderMaintenanceDetails());
+    root.append(secondary);
+  }
+
+  const unwatch = feature.on('changed', () => {
+    refreshAll();
+  });
+
+  refreshAll();
+
+  return {
+    update(next) {
+      context = next;
+    },
+    dispose() {
+      disposed = true;
+      stopMicStream();
+      if (pollTimer) clearTimeout(pollTimer);
+      unwatch();
+      root.remove();
+    },
+    focus() {
+      root.focus?.();
+    },
+  };
+}
+
+export default defineControlUiPlugin({
+  id: 'openclaw-parakeet',
+  activate(host) {
+    const unregisterPage = host.ui.registerPage({
+      id: 'parakeet',
+      label: 'NVIDIA Parakeet',
+      mount: mountParakeetPage,
+    });
+    const unregisterNav = host.ui.registerNavigation({
+      id: 'parakeet',
+      label: 'NVIDIA Parakeet',
+      page: { id: 'parakeet' },
+      icon: 'mic',
+      order: 45,
+    });
+    return () => {
+      unregisterNav();
+      unregisterPage();
+    };
+  },
+});

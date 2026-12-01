@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { applyCustomDictionary, postProcessTranscript } from '../src/postprocess.mjs';
+import {
+  MLX_MODEL_CATALOG,
+  ONNX_MODEL_CATALOG,
+  getModelCatalog,
+  isLocalModelPath,
+  loadSettings,
+  resolveModelPath,
+  saveSettings,
+} from '../src/settings.mjs';
+import { resolveUvRelease, selectBackend } from '../src/worker-manager.mjs';
+
+test('custom dictionary applies longest-phrase-first and respects wholeWord', () => {
+  const dict = [
+    { from: 'open claw', to: 'OpenClaw', caseSensitive: false, wholeWord: true },
+    { from: 'claw cast', to: 'ClawCast', caseSensitive: false, wholeWord: true },
+  ];
+  assert.equal(
+    applyCustomDictionary('welcome to open claw and claw cast', dict),
+    'welcome to OpenClaw and ClawCast',
+  );
+});
+
+test('postProcessTranscript strips trailing period on short single-sentence prompts only', () => {
+  const shortOut = postProcessTranscript('  Um,  test open claw.  ', {
+    removeFillers: true,
+    collapseWhitespace: true,
+    stripTrailingPeriod: true,
+    dictionary: [{ from: 'open claw', to: 'OpenClaw', caseSensitive: false, wholeWord: true }],
+  });
+  assert.equal(shortOut, 'test OpenClaw');
+
+  const multiSentence = postProcessTranscript('First sentence. Second sentence.', {
+    collapseWhitespace: true,
+    stripTrailingPeriod: true,
+  });
+  assert.equal(multiSentence, 'First sentence. Second sentence.');
+});
+
+test('settings persist atomically including cleanup defaults and provider backup', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'openclaw-parakeet-settings-'));
+  try {
+    const init = loadSettings(tmp, {}, 'mlx');
+    assert.equal(init.model, MLX_MODEL_CATALOG[0].id);
+    assert.equal(init.cleanup.removeFillers, true);
+    assert.equal(init.cleanup.stripTrailingPeriod, true);
+    saveSettings(tmp, { ...init, providerBackup: { streamingProvider: 'elevenlabs' } }, {}, 'mlx');
+    const reloaded = loadSettings(tmp, {}, 'mlx');
+    assert.deepEqual(reloaded.providerBackup, { streamingProvider: 'elevenlabs' });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('local model path detection handles POSIX and Windows paths', () => {
+  assert.equal(isLocalModelPath('mlx-community/parakeet-tdt-0.6b-v3'), false);
+  assert.equal(isLocalModelPath('nemo-parakeet-tdt-0.6b-v3'), false);
+  assert.equal(isLocalModelPath('~/models/parakeet'), true);
+  assert.equal(isLocalModelPath('/opt/models/parakeet'), true);
+  assert.equal(isLocalModelPath('C:\\Models\\parakeet-v3'), true);
+  assert.equal(resolveModelPath('~/models/parakeet'), path.join(os.homedir(), 'models/parakeet'));
+});
+
+test('backend selection picks optimal engine across Apple Silicon, NVIDIA CUDA, and CPU', () => {
+  const mac = selectBackend({ platform: 'darwin', arch: 'arm64', nvidiaGpu: null });
+  assert.equal(mac.backend, 'mlx');
+  assert.equal(getModelCatalog(mac.backend)[0].id, MLX_MODEL_CATALOG[0].id);
+
+  const winCuda = selectBackend({ platform: 'win32', arch: 'x64', nvidiaGpu: 'NVIDIA GeForce RTX 4090' });
+  assert.equal(winCuda.backend, 'onnx-cuda');
+  assert.equal(getModelCatalog(winCuda.backend)[0].id, ONNX_MODEL_CATALOG[0].id);
+
+  const spark = selectBackend({ platform: 'linux', arch: 'arm64', nvidiaGpu: 'NVIDIA GB10' });
+  assert.equal(spark.backend, 'onnx-cuda');
+
+  const winCpu = selectBackend({ platform: 'win32', arch: 'x64', nvidiaGpu: null });
+  assert.equal(winCpu.backend, 'onnx-cpu');
+
+  const intelMac = selectBackend({ platform: 'darwin', arch: 'x64', nvidiaGpu: null });
+  assert.equal(intelMac.backend, 'onnx-cpu');
+});
+
+test('standalone uv release URLs resolve for all 6 desktop/edge platforms', () => {
+  for (const [platform, arch, ext] of [
+    ['darwin', 'arm64', 'tar.gz'],
+    ['darwin', 'x64', 'tar.gz'],
+    ['linux', 'x64', 'tar.gz'],
+    ['linux', 'arm64', 'tar.gz'],
+    ['win32', 'x64', 'zip'],
+    ['win32', 'arm64', 'zip'],
+  ]) {
+    const rel = resolveUvRelease(platform, arch);
+    assert.ok(rel, `missing uv release for ${platform}/${arch}`);
+    assert.equal(rel.archiveKind, ext);
+    assert.ok(rel.url.startsWith('https://github.com/astral-sh/uv/releases/latest/download/'));
+  }
+});
+
+test('Python worker syntax is valid', () => {
+  execFileSync('python3', ['-m', 'py_compile', path.resolve('worker/parakeet_worker.py')], {
+    stdio: 'pipe',
+  });
+});
