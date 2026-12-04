@@ -19,6 +19,7 @@ import {
   buildActivateParakeetPatch,
   buildProviderBackup,
   buildSwitchProviderPatch,
+  buildUpdateActiveModelPatch,
   getRoutingState,
 } from '../src/routing.mjs';
 
@@ -141,7 +142,7 @@ test('dictation routing reads and writes talk.transcription.provider without tou
   const active = { ...cfg, ...activate.patch };
   const edited = { provider: 'openai', model: 'gpt-4o', capabilities: ['image'] };
   active.tools.media.models[1] = edited;
-  const switched = buildSwitchProviderPatch('elevenlabs', active, backup, activate.patch.tools.media.models[0].model);
+  const switched = buildSwitchProviderPatch('elevenlabs', active, backup);
   assert.deepEqual(switched.patch.talk, { transcription: { provider: 'elevenlabs' } });
   assert.equal(switched.patch.plugins, undefined);
   assert.deepEqual(switched.patch.tools.media.models, [edited]);
@@ -155,11 +156,25 @@ test('provider switch refuses to remove ambiguous local rows and never restores 
   const withModels = (models) => ({ tools: { media: { models } } });
   const backup = buildProviderBackup(withModels([audio]), null);
   for (const models of [[local, local], [{ ...local, capabilities: ['audio', 'image'] }]]) {
-    assert.throws(() => buildSwitchProviderPatch('deepgram', withModels(models), backup, model), /Review your batch audio/);
+    assert.throws(() => buildSwitchProviderPatch('deepgram', withModels(models), backup), /Review your batch audio/);
   }
-  assert.deepEqual(buildSwitchProviderPatch('deepgram', withModels([audio]), backup, model), {
+  assert.deepEqual(buildSwitchProviderPatch('deepgram', withModels([audio]), backup), {
     patch: { talk: { transcription: { provider: 'deepgram' } } },
     replacePaths: [],
+  });
+});
+
+test('reactivation updates just the existing local row without replaying an archived list', () => {
+  const prior = { provider: 'parakeet-local', model: 'old-cache', capabilities: ['audio'] };
+  const edited = { provider: 'openai', model: 'gpt-4o', capabilities: ['image'] };
+  const cfg = { talk: { transcription: { provider: 'deepgram' } }, tools: { media: { models: [prior, edited] } } };
+  assert.equal(buildUpdateActiveModelPatch(cfg, null, 'new-cache'), null);
+  assert.deepEqual(buildUpdateActiveModelPatch(cfg, null, 'new-cache', { activate: true }), {
+    patch: {
+      talk: { transcription: { provider: 'parakeet-local' } },
+      tools: { media: { models: [{ ...prior, model: 'new-cache' }, edited] } },
+    },
+    replacePaths: ['tools.media.models'],
   });
 });
 

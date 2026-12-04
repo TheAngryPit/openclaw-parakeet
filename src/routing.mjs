@@ -46,10 +46,11 @@ function sameConfigValue(left, right) {
     keys.every((key) => Object.hasOwn(right, key) && sameConfigValue(left[key], right[key]));
 }
 
-function ownedLocalIndex(models, model, backup) {
+function ownedLocalIndex(models, backup) {
   const index = models.findIndex((entry) => entry.provider === 'parakeet-local');
   if (index < 0) return index;
-  if (!model || !sameConfigValue(models[index], localAudioRow(model)) ||
+  const { model } = models[index];
+  if (typeof model !== 'string' || !model || !sameConfigValue(models[index], localAudioRow(model)) ||
       models.some((entry, i) => i !== index && entry.provider === 'parakeet-local') ||
       (Array.isArray(backup?.mediaModels) && backup.mediaModels.some((entry) => entry.provider === 'parakeet-local'))) {
     throw new Error('Review your batch audio models before changing the Parakeet route.');
@@ -72,10 +73,10 @@ export function buildActivateParakeetPatch(gatewayConfig, model) {
   };
 }
 
-export function buildSwitchProviderPatch(targetProvider, gatewayConfig, backup, model) {
+export function buildSwitchProviderPatch(targetProvider, gatewayConfig, backup) {
   const patch = { talk: { transcription: { provider: targetProvider } } };
   const models = gatewayConfig?.tools?.media?.models || [];
-  const owned = ownedLocalIndex(models, model, backup);
+  const owned = ownedLocalIndex(models, backup);
   if (owned < 0) return { patch, replacePaths: [] };
 
   const live = models.filter((_, index) => index !== owned);
@@ -98,17 +99,25 @@ export function buildSwitchProviderPatch(targetProvider, gatewayConfig, backup, 
   return { patch, replacePaths: ['tools.media.models'] };
 }
 
-export function buildUpdateActiveModelPatch(gatewayConfig, backup, previousModel, nextModel) {
+export function buildUpdateActiveModelPatch(gatewayConfig, backup, nextModel, { activate = false } = {}) {
+  const hasLocalTalk = gatewayConfig?.talk?.transcription?.provider === 'parakeet-local';
   const models = gatewayConfig?.tools?.media?.models || [];
-  const owned = ownedLocalIndex(models, previousModel, backup);
-  if (gatewayConfig?.talk?.transcription?.provider !== 'parakeet-local' || owned < 0 ||
-      models.some((entry, index) => index !== owned &&
-        (!Array.isArray(entry.capabilities) || entry.capabilities.includes('audio')))) {
+  if (!activate && (!hasLocalTalk || !models.some((entry) => entry.provider === 'parakeet-local' && entry.model !== nextModel))) {
+    return null;
+  }
+
+  const owned = ownedLocalIndex(models, backup);
+  if (owned < 0 || models.some((entry, index) => index !== owned &&
+      (!Array.isArray(entry.capabilities) || entry.capabilities.includes('audio')))) {
     throw new Error('Review your batch audio models before changing the active Parakeet model.');
   }
-  if (previousModel === nextModel) return null;
-  return {
-    patch: { tools: { media: { models: models.map((entry, index) => index === owned ? localAudioRow(nextModel) : entry) } } },
-    replacePaths: ['tools.media.models'],
-  };
+
+  const patch = {};
+  const replacePaths = [];
+  if (models[owned].model !== nextModel) {
+    patch.tools = { media: { models: models.map((entry, index) => index === owned ? localAudioRow(nextModel) : entry) } };
+    replacePaths.push('tools.media.models');
+  }
+  if (activate && !hasLocalTalk) patch.talk = { transcription: { provider: 'parakeet-local' } };
+  return Object.keys(patch).length ? { patch, replacePaths } : null;
 }

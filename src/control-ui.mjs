@@ -265,8 +265,8 @@ function mountParakeetPage(container, initialContext) {
         return;
       }
       const { config, baseHash } = await readGatewayConfig();
-      const { model, providerBackup } = state.settings;
-      const plan = buildSwitchProviderPatch(targetProvider, config, providerBackup, model);
+      const { providerBackup } = state.settings;
+      const plan = buildSwitchProviderPatch(targetProvider, config, providerBackup);
       const { deferred } = await patchGatewayConfig(plan, baseHash);
       if (providerBackup) await settleProviderBackup(null);
       await refreshAll();
@@ -304,8 +304,11 @@ function mountParakeetPage(container, initialContext) {
     const { config, baseHash } = await readGatewayConfig();
     const { model, providerBackup } = state.settings;
     if (config?.tools?.media?.models?.some((entry) => entry.provider === 'parakeet-local')) {
-      buildUpdateActiveModelPatch(config, providerBackup, model, model);
-      return { deferred: false };
+      const plan = buildUpdateActiveModelPatch(config, providerBackup, model, { activate: true });
+      if (!plan) return { deferred: false };
+      const res = await patchGatewayConfig(plan, baseHash);
+      await refreshGatewayConfig();
+      return res;
     }
     const backup = buildProviderBackup(config, talkCatalog);
     const res = await patchGatewayConfig(buildActivateParakeetPatch(config, model), baseHash);
@@ -351,8 +354,6 @@ function mountParakeetPage(container, initialContext) {
           wholeWord: d.wholeWord !== false,
         }))
         .filter((d) => d.from && d.to);
-      const previousModel = state.settings.model;
-      const changedActiveModel = resolvedModel !== previousModel && getRoutingState().isFullyActive;
       state = await invoke('save_settings', {
         model: resolvedModel,
         autoStart: draftAutoStart,
@@ -364,12 +365,14 @@ function mountParakeetPage(container, initialContext) {
         dictionary: cleanedDict,
       });
       syncDraftFromState();
-      if (changedActiveModel && state.installed && state.worker.ready) {
+      if (state.installed && state.worker.ready) {
         try {
           const { config, baseHash } = await readGatewayConfig();
-          const plan = buildUpdateActiveModelPatch(config, state.settings.providerBackup, previousModel, resolvedModel);
-          if (plan) await patchGatewayConfig(plan, baseHash);
-          await refreshGatewayConfig();
+          const plan = buildUpdateActiveModelPatch(config, state.settings.providerBackup, resolvedModel);
+          if (plan) {
+            await patchGatewayConfig(plan, baseHash);
+            await refreshGatewayConfig();
+          }
         } catch (err) {
           setBanner(`Settings saved, but routing was not changed: ${err instanceof Error ? err.message : String(err)}`, true);
           return;
