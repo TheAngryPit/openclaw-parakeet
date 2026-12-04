@@ -23,8 +23,7 @@
         "pattern": "^/"
       },
       "model": {
-        "type": "string",
-        "default": "mlx-community/parakeet-tdt-0.6b-v3"
+        "type": "string"
       },
       "autoStart": {
         "type": "boolean",
