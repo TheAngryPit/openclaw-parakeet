@@ -58,9 +58,9 @@
     }
   },
   "controlUi": {
-    "entry": "dist/control-ui/e9c92836df7dac89dc801e5c1186ab62ac20ed94de320ba85b8469908e18ae1d/index.js",
+    "entry": "dist/control-ui/22e92e6eda9a3b27b62e52fc1f73c5d1e79ad03c8f59778ae5877389d249cc2a/index.js",
     "styles": [
-      "dist/control-ui/e9c92836df7dac89dc801e5c1186ab62ac20ed94de320ba85b8469908e18ae1d/index.css"
+      "dist/control-ui/22e92e6eda9a3b27b62e52fc1f73c5d1e79ad03c8f59778ae5877389d249cc2a/index.css"
     ]
   },
   "mediaUnderstandingProviderMetadata": {
